@@ -133,6 +133,37 @@ def _ai_semantic_check(new_title, existing_titles):
         return False, None
 
     try:
+        from core.shared import decision_dedup
+
+        d2_mode = decision_dedup.get_dedup_mode()
+    except Exception:
+        decision_dedup = None
+        d2_mode = "off"
+
+    d2_verdict = None
+    if decision_dedup is not None and d2_mode in ("shadow", "active"):
+        try:
+            d2_verdict = decision_dedup.check_title_duplicate_decision2(
+                new_title_str, candidates, mode=d2_mode
+            )
+            if d2_mode == "active":
+                logger.info(
+                    "  [Decision2 标题查重] active 判定: duplicate={}, matched={}",
+                    d2_verdict[0],
+                    d2_verdict[1],
+                )
+                return d2_verdict[0], d2_verdict[1]
+            logger.info(
+                "  [Decision2 标题查重] shadow 对比记录: duplicate={}, matched={}",
+                d2_verdict[0],
+                d2_verdict[1],
+            )
+        except WorkflowCancelled:
+            raise
+        except Exception as exc:
+            logger.warning("Decision 2 标题语义查重降级回旧链路: {}", exc)
+
+    try:
         from core.shared.llm import call_deepseek_with_retry
     except ImportError:
         return False, None

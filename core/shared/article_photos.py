@@ -78,6 +78,27 @@ def _select_images(slots, directory, use_ai_first, cover_title="", section_conte
                     seen.add(photo.source_url)
                     images[index] = (photo.path, photo)
 
+            if images:
+                try:
+                    from core.shared import decision_media_gate
+
+                    media_mode = decision_media_gate.get_media_gate_mode()
+                    if media_mode != "off":
+                        rejected_indices, _ = decision_media_gate.evaluate_candidate_images(
+                            images,
+                            slots=slots,
+                            cover_title=cover_title or "",
+                            section_contexts=ctx_map,
+                            mode=media_mode,
+                        )
+                        if media_mode == "active" and rejected_indices:
+                            for r_idx in rejected_indices:
+                                images.pop(r_idx, None)
+                except WorkflowCancelled:
+                    raise
+                except Exception as exc:
+                    logger.warning("Decision 2 图源门禁已降级跳过: {}", exc)
+
         check_cancelled()
         missing_indices = [index for index in slots if index not in images]
         cap = max(0, int(max_ai_images))

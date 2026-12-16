@@ -16,12 +16,20 @@ from config import (
     LLM_WRITER_REASONING_EFFORT,
     WECHAT_DIGEST_MAX_LEN,
 )
+from core.shared import gemini_decisions
+from core.shared.gemini_decisions import DecisionError
 from core.shared.llm import call_deepseek_with_retry, validate_article_length
+from core.shared.runtime import WorkflowCancelled
 from core.hotspots.narrative import (
     ARCHETYPES,
     select_narrative_archetype,
     select_dynamic_hook,
 )
+
+
+def call_decision2(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    """Delegate dynamically to `gemini_decisions.call_decision2` to avoid stale mock bindings."""
+    return gemini_decisions.call_decision2(*args, **kwargs)
 
 SYSTEM_PROMPT = f"""
 你是公众号「{BRAND_NAME}」的主笔，秉持「终极钻研」底色，长期写 AI、硬核科技与产业政策的深度评论。
@@ -104,7 +112,88 @@ def _format_hotspot_tiers(tiers: List[Dict[str, Any]]) -> str:
     return "\n".join(blocks)
 
 
+def get_hotspots_decision_mode() -> str:
+    raw = os.getenv("WECHAT_DECISION2_HOTSPOTS_MODE", "off").strip().lower()
+    if raw in ("shadow", "active"):
+        return raw
+    return "off"
+
+
+def score_hotspots_with_decision2(topics):
+    """Score and optionally pre-filter hotspot topics using Gemini Decision 2 (`score`)."""
+    items = list(topics) if topics else []
+    mode = get_hotspots_decision_mode()
+    if mode == "off" or not items:
+        return items
+
+    lines = []
+    questions: Dict[str, Dict[str, Any]] = {}
+    capped = items[:50]
+    for idx, t in enumerate(capped):
+        title = t.title.strip() if hasattr(t, "title") and isinstance(getattr(t, "title"), str) else str(t).strip()
+        source_id = getattr(t, "source_id", "") if hasattr(t, "title") else ""
+        summary = getattr(t, "summary", "")[:120] if hasattr(t, "title") and getattr(t, "summary", "") else ""
+        tag = f"[{source_id}] " if source_id else ""
+        sum_part = f" — {summary}" if summary else ""
+        lines.append(f"- item_{idx}: {tag}{title}{sum_part}")
+        questions[f"item_{idx}"] = {
+            "type": "score",
+            "instructions": (
+                f"评估选题 item_{idx}（{tag}{title}）对于「{BRAND_NAME}」科技/AI/产业政策深度专栏的选题价值"
+            ),
+            "criteria": [
+                "完全无关（娱乐八卦、明星红毯、纯社会猎奇）",
+                "边缘泛科技或信息过少",
+                "明确的 AI/开源/硬件/科研新动态",
+                "硬核 AI 工程突破、重磅模型报告或国家级算力/产业政策发布",
+            ],
+        }
+
+    if not questions:
+        return items
+
+    try:
+        res = call_decision2(
+            "\n".join(lines),
+            questions,
+            task="hotspots_prefilter",
+            mode=mode,
+            case_key=f"hotspots_{len(questions)}",
+        )
+    except WorkflowCancelled:
+        raise
+    except (DecisionError, Exception) as exc:
+        logger.warning("Decision 2 热点预筛选降级保留全量列表: {}", exc)
+        return items
+
+    answers = res.get("answers") or {}
+    scored: List[tuple[int, float, float, Any]] = []
+    for idx, item in enumerate(capped):
+        ans = answers.get(f"item_{idx}") or {}
+        score_val = float(ans.get("score", 1.5))
+        conf_val = float(ans.get("confidence", 0.5))
+        scored.append((idx, score_val, conf_val, item))
+
+    if mode == "shadow":
+        logger.info(
+            "  [Decision2 热点预筛选 shadow] 已评估 {} 条候选话题，保留原序",
+            len(scored),
+        )
+        return items
+
+    kept = [entry for entry in scored if entry[1] >= 0.8]
+    kept.sort(key=lambda e: (e[1], e[2]), reverse=True)
+    result = [entry[3] for entry in kept]
+    if len(items) > 50:
+        result.extend(items[50:])
+    return result
+
+
 def filter_tech_hotspots(topics):
+    if isinstance(topics, list) and get_hotspots_decision_mode() != "off":
+        topics = score_hotspots_with_decision2(topics)
+        if not topics:
+            return []
     logger.info("DeepSeek 正在跨平台筛选科技、政策与研学热点...")
     today_str = datetime.now().strftime("%Y年%m月%d日")
 

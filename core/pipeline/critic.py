@@ -6,9 +6,19 @@
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
+
+from core.shared import gemini_decisions
+from core.shared.gemini_decisions import DecisionError
+from core.shared.runtime import WorkflowCancelled
+
+
+def call_decision2(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    """Delegate dynamically to `gemini_decisions.call_decision2` to avoid stale mock bindings."""
+    return gemini_decisions.call_decision2(*args, **kwargs)
 
 # 涉及论断和具体语境的套话只提示审校。程序仅删除可独立去掉的段首过渡语。
 _REMOVABLE_LEADS = (
@@ -212,6 +222,56 @@ def evaluate_article_quality(
         elif black_bold_cnt < 5:
             score -= 10
             issues.append(f"文稿正文黑色重点标粗偏少 ({black_bold_cnt} < 5)")
+
+    fact_mode = os.getenv("WECHAT_DECISION2_FACT_MODE", "off").strip().lower()
+    if fact_mode in ("shadow", "active") and fact_context and str(fact_context).strip():
+        try:
+            fact_input = (
+                f"文章标题：{clean_title}\n\n"
+                f"参考事实与资料上下文：\n{str(fact_context).strip()[:4000]}\n\n"
+                f"待审正文摘录：\n{plain_text[:6000]}"
+            )
+            fact_questions = {
+                "fact_consistency": {
+                    "type": "choice",
+                    "instructions": (
+                        "核对【待审正文摘录】中的核心时间线、主体名称、关键数值及因果论断"
+                        "是否与【参考事实与资料上下文】一致。"
+                        "仅当正文出现与事实材料明确相悖的陈述时判定为 contradicted。"
+                    ),
+                    "criteria": {
+                        "supported": "核心事实与参考材料一致或未见冲突",
+                        "contradicted": "正文关键时间、数字、事件或主体归属与参考材料明确冲突",
+                        "insufficient": "参考材料信息不足以确证或证伪正文论述",
+                    },
+                }
+            }
+            d2_res = call_decision2(
+                fact_input,
+                fact_questions,
+                task="critic_fact_check",
+                mode=fact_mode,
+                case_key=clean_title or "article",
+            )
+            ans = (d2_res.get("answers") or {}).get("fact_consistency") or {}
+            verdict = str(ans.get("choice", "insufficient"))
+            confidence = float(ans.get("confidence", 0.0))
+            if verdict == "contradicted" and confidence >= 0.75:
+                if fact_mode == "active":
+                    score -= 30
+                    issues.append(
+                        f"事实一致性门禁告警：正文关键事实与参考资料存在高置信度矛盾（置信度 {confidence:.2f}），请核实数据与时间线"
+                    )
+                else:
+                    logger.info(
+                        "  [Decision2 事实门禁 shadow] 检测到高置信度潜在事实矛盾 (conf={:.2f}): {}",
+                        confidence,
+                        clean_title,
+                    )
+        except WorkflowCancelled:
+            raise
+        except (DecisionError, Exception) as exc:
+            logger.warning("Decision 2 事实一致性门禁降级跳过: {}", exc)
 
     score = max(0, min(100, score))
     passed = score >= min_pass_score

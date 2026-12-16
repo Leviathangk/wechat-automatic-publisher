@@ -3,9 +3,11 @@
 # ==========================================
 
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
-# 加载 .env 文件中的环境变量
+# 加载 .env 文件中的环境变量（显式绑定项目根目录，不依赖当前工作目录）
+load_dotenv(Path(__file__).resolve().parent / ".env")
 load_dotenv()
 
 

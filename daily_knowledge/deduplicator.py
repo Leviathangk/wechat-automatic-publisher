@@ -11,7 +11,27 @@ def check_duplicate_with_llm(new_concept: str, historical_concepts: list[str]) -
     """
     if not historical_concepts:
         return False
-        
+
+    try:
+        from core.shared import decision_dedup
+
+        d2_mode = decision_dedup.get_dedup_mode()
+    except Exception:
+        decision_dedup = None
+        d2_mode = "off"
+
+    if decision_dedup is not None and d2_mode in ("shadow", "active"):
+        try:
+            is_dup, matched, meta = decision_dedup.check_concept_duplicate_decision2(
+                new_concept, historical_concepts, mode=d2_mode
+            )
+            if d2_mode == "active":
+                return bool(is_dup)
+        except WorkflowCancelled:
+            raise
+        except Exception as exc:
+            print(f"Decision 2 概念语义查重降级回旧链路: {exc}")
+
     client = LLMClient()
     
     system_prompt = """
